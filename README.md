@@ -15,6 +15,100 @@ read [README_MODAL_OWN_WORKSPACE.md](README_MODAL_OWN_WORKSPACE.md).
 
 Course handouts are distributed separately.
 
+## Running Locally or on Google Colab (Quick Start)
+
+This fork defaults to **`local`** execution so every assignment launcher works
+directly on your own CUDA GPU—or on a Google Colab GPU via `google-colab-cli`—without
+requiring Modal.
+
+Switch backends anytime via `CONFIG_EXECUTION_BACKEND` in [utils.py](utils.py) or the
+environment variable `DL_ALCHEMY_BACKEND=local|colab|modal`:
+
+| Backend | How to select | Default `d8` (9,375 steps + 100 evals) | Notes |
+|---|---|---:|---|
+| **`local`** (default) | `DL_ALCHEMY_BACKEND=local` | ~1h 40m (RTX 5060 Ti 16 GB) | Auto micro-batches to fit 16 GB (`micro_batch_size=8`, Hessian `chunk=2`) |
+| **`colab`** | `DL_ALCHEMY_BACKEND=colab` | **15.4 min** (Colab `G4` Blackwell 96 GB, ~3.2 CUs) | Full `batch_size=64`, Hessian `chunk=4`, auto Google Drive persistence |
+| **`modal`** | `DL_ALCHEMY_BACKEND=modal` | ~10 min (H100) | Original course Modal workflow (sections 0–13 below) |
+
+### Local CUDA GPU
+
+1. **Install dependencies** (Python `3.11`, PyTorch `cu128` with Blackwell `sm_120` support):
+   ```bash
+   uv sync
+   uv run python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+   ```
+2. **Download datasets permanently** (saved under `~/dl_alchemy/data` by default, or `CONFIG_DATA_DIR` in [utils.py](utils.py)):
+   ```bash
+   # DCLM dataset for A1–A5 (~18.3 GiB, sha256-verified)
+   uv run python -m download_data
+
+   # Assignment 6 DNA dataset + pretrained references (~2.25 GiB)
+   uv run hf download kothasuhas/dl_alchemy_a6_generalization \
+     --repo-type dataset --revision 145bebd16541824ae099735b57a830aeb410c716 \
+     --local-dir data/a6_generalization/v1
+   ```
+3. **Run any experiment launcher directly**:
+   ```bash
+   uv run python -m experiments.smoke.modal_smoke_train
+   uv run python -m experiments.a1_basics.p1_hyperparameters
+   uv run python -m experiments.a3_optimization.p4_inside_the_hessian
+   uv run python -m experiments.a4_stability.sweeps
+   ```
+   - Effective `batch_size` and run names are preserved via gradient accumulation (`CONFIG_LOCAL_MAX_MICRO_BATCH_SIZE = 8`, overridable with `DL_ALCHEMY_LOCAL_MAX_MICRO_BATCH_SIZE=none`).
+   - If W&B is not logged in locally, runs automatically fall back to `WANDB_MODE=offline` so logs save under `./wandb/`. For online W&B, set `CONFIG_WANDB_ENTITY` in [utils.py](utils.py) and run `uv run wandb login`.
+   - Completed checkpoints are skipped automatically on re-runs.
+
+### Google Colab (`G4` 96 GB / `A100` / `H100`)
+
+1. **Install and sign in to Google's Colab CLI once**:
+   ```bash
+   uv tool install google-colab-cli
+   colab login
+   uv run python -m colab_train usage
+   ```
+2. **Connect a GPU runtime and adopt it** (recommended over `colab new`, which can hit gateway timeouts on some accounts):
+   - Open <https://colab.research.google.com/>, connect to a **`G4`** (RTX PRO 6000 Blackwell, 96 GB) runtime, and optionally mount Google Drive in a notebook cell for permanent data and checkpoint storage:
+     ```python
+     from google.colab import drive
+     drive.mount('/content/drive')
+     ```
+   - Attach the CLI to your active browser runtime:
+     ```bash
+     uv run python -m colab_train adopt
+     colab status
+     ```
+3. **Optional 0-CU one-time permanent dataset setup on Google Drive**:
+   - Connect to a **free CPU** runtime in Colab, run `drive.mount('/content/drive')`, then run locally:
+     ```bash
+     uv run python -m colab_train prepare-data --a6
+     ```
+   - Datasets are stored permanently in `/content/drive/MyDrive/dl_alchemy/data/` and staged sequentially to the VM's local NVMe on each GPU session (avoiding slow random FUSE seeks). Checkpoints are written directly to `/content/drive/MyDrive/dl_alchemy/ckpts/`.
+4. **Run any experiment on Colab**:
+   ```bash
+   DL_ALCHEMY_BACKEND=colab uv run python -m experiments.smoke.modal_smoke_train
+   DL_ALCHEMY_BACKEND=colab uv run python -m experiments.a1_basics.p1_hyperparameters
+   ```
+   - Completed artifacts are automatically downloaded back to local `MODEL_DIR` when the job finishes.
+   - Adopted browser sessions are **never** auto-stopped; disconnect in Colab or run `uv run python -m colab_train stop` when finished (`G4` uses ~12.35 CU/hr while active).
+   - You can also open an interactive shell on the runtime with `colab ssh -s dl-alchemy` (after generating an SSH key such as `ssh-keygen -t ecdsa -b 384`).
+
+### Parallel Runs & Benchmarking
+
+- `CONFIG_LOCAL_MAX_PARALLEL_RUNS = "auto"` in [utils.py](utils.py) picks ~optimal concurrency for both local and Colab GPUs:
+  - **1 run per GPU** for compute-saturated models (`d4`–`d10` at `bs=64, seq=1024`), where a single `d8` already hits 100% `G4` utilization (756k tok/s) and multi-process packing loses ~8% to context switching while delaying checkpoint saves.
+  - **Up to 4 parallel workers** (with automatic NVIDIA MPS and `torch.compile(mode="default")`) for tiny under-saturated runs (`<5M` params or `<32k` tok/step, e.g. A5 SpamLang) on ≥32 GB GPUs.
+  - Override explicitly anytime (clamped safely to VRAM capacity):
+    ```bash
+    DL_ALCHEMY_BACKEND=colab DL_ALCHEMY_LOCAL_MAX_PARALLEL_RUNS=2 uv run python -m experiments.a1_basics.p1_hyperparameters
+    ```
+- Benchmark your active Colab GPU (model scaling ladder, A3 Hessian HVP, concurrent packing, and live `nvidia-smi` telemetry):
+  ```bash
+  uv run python -m scripts.benchmark_colab_gpu
+  ```
+  Measured on Colab `G4` (RTX PRO 6000 Blackwell, 95 GiB): `d4` = 3.3 min, `d6` = 7.4 min, `d8` = 13.5 min (+1.8 min eval = **15.4 min**), `d10` = 23.3 min, A3 FP32 Hessian HVP (`chunk=4, retain=False`) = **2.27 s/HVP**.
+
+---
+
 The default-run and LR-tuning examples below cover setup and the experiment
 workflow. Assignment starters and measurement tools are in
 [experiments/a3_optimization](experiments/a3_optimization/README.md) and
@@ -97,11 +191,11 @@ Most Modal students should not need to change the path settings in `utils.py`.
 
 ## 5. Install Python Dependencies
 
-The repo pins Python `3.10` in `.python-version`. Install Python and the
+The repo pins Python `3.11` in `.python-version` (with PyTorch `cu128` for CUDA/Blackwell support). Install Python and the
 repo dependencies:
 
 ```bash
-uv python install 3.10
+uv python install 3.11
 uv sync
 ```
 
