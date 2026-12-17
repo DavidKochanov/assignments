@@ -71,20 +71,32 @@ def grid(names=None):
             for lr in learning_rates(name)]
 
 
-def launch(names=('d8',), *, rates=None, local=False, dry_run=False, **overrides):
+def launch(names=('d8',), *, rates=None, local=None, backend=None, dry_run=False, **overrides):
     """Launch only the named models. Omit rates for their five-rate grids."""
+    from utils import execution_backend
+
     configs = [config(name, lr, **overrides) for name in names
                for lr in (learning_rates(name) if rates is None else rates)]
     if dry_run:
         for cfg in configs:
             print(cfg.run_name, cfg.model_builder, cfg.learning_rate)
-    elif local:
-        from train import train
-        for cfg in configs:
-            train(cfg)
+        return configs
+    if backend is not None:
+        resolved = backend.strip().lower()
+    elif local is True:
+        resolved = 'local'
+    elif local is False:
+        resolved = 'modal'
     else:
-        from modal_train import launch_training_jobs
-        return launch_training_jobs(configs, max_parallel_runs=min(2, len(configs)))
+        resolved = execution_backend()
+    if resolved == 'local':
+        from local_train import launch_training_jobs
+        return launch_training_jobs(configs)
+    if resolved == 'colab':
+        from colab_train import launch_training_jobs
+        return launch_training_jobs(configs)
+    from modal_train import launch_training_jobs
+    return launch_training_jobs(configs, max_parallel_runs=min(2, len(configs)), backend='modal')
 
 
 def launch_one(name='d8', lr=None, **kwargs):

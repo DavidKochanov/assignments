@@ -70,24 +70,36 @@ def pairs():
     return cells
 
 
-def check_prefix_checkpoints(prefix=PREFIX):
-    """Fail before launching if the prefix's kept checkpoints are not on the volume yet."""
-    from pathlib import PurePosixPath
+def check_prefix_checkpoints(prefix=PREFIX, *, local=None):
+    """Fail before launching if the prefix's kept checkpoints are not present yet."""
+    from utils import MODEL_DIR, use_local_backend
 
-    from modal.exception import NotFoundError
+    run_locally = use_local_backend() if local is None else local
+    run_name = training_run_name(prefix)
+    if run_locally:
+        run_dir = Path(MODEL_DIR) / run_name
+        missing = [
+            step
+            for step in prefix.keep_checkpoint_steps
+            if not (run_dir / f"step_{step}.pt").is_file()
+        ]
+    else:
+        from pathlib import PurePosixPath
 
-    from modal_train import _model_volume_path
-    from modal_utils import user_volume
+        from modal.exception import NotFoundError
 
-    try:
-        entries = user_volume.listdir(_model_volume_path(training_run_name(prefix)))
-    except NotFoundError:
-        entries = []
-    names = {PurePosixPath(entry.path).name for entry in entries}
-    missing = [step for step in prefix.keep_checkpoint_steps if f"step_{step}.pt" not in names]
+        from modal_train import _model_volume_path
+        from modal_utils import user_volume
+
+        try:
+            entries = user_volume.listdir(_model_volume_path(run_name))
+        except NotFoundError:
+            entries = []
+        names = {PurePosixPath(entry.path).name for entry in entries}
+        missing = [step for step in prefix.keep_checkpoint_steps if f"step_{step}.pt" not in names]
     if missing:
         raise SystemExit(
-            f"Prefix {training_run_name(prefix)!r} has no checkpoints for steps {missing}. "
+            f"Prefix {run_name!r} has no checkpoints for steps {missing}. "
             "Run the prefix stage and wait for it to finish."
         )
 
@@ -99,22 +111,39 @@ def check_prefix_checkpoints(prefix=PREFIX):
 
 
 def main():
+    from utils import MODEL_DIR, execution_backend
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("prefix", "branches", "measure"))
+    backend_group = parser.add_mutually_exclusive_group()
+    backend_group.add_argument("--local", dest="backend", action="store_const", const="local",
+                               help="run on this machine's GPU")
+    backend_group.add_argument("--colab", dest="backend", action="store_const", const="colab",
+                               help="run on a Google Colab GPU via colab CLI")
+    backend_group.add_argument("--modal", dest="backend", action="store_const", const="modal",
+                               help="submit remote jobs to Modal")
     args = parser.parse_args()
+    backend = args.backend or execution_backend()
     if args.stage == "prefix":
         from modal_train import launch_training_jobs
 
-        launch_training_jobs([PREFIX])
+        launch_training_jobs([PREFIX], backend=backend)
     elif args.stage == "branches":
         from modal_train import launch_training_jobs
 
-        check_prefix_checkpoints()
-        launch_training_jobs([run for runs in BRANCHES.values() for run in runs])
+        check_prefix_checkpoints(local=(backend != "modal"))
+        launch_training_jobs([run for runs in BRANCHES.values() for run in runs], backend=backend)
     else:
-        from experiments.a3_optimization.connectivity import measure_pairs_on_modal
+        if backend != "modal":
+            import torch
+            from experiments.a3_optimization.connectivity import measure_pairs
 
-        rows = measure_pairs_on_modal(pairs())
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            rows = measure_pairs(pairs(), model_dir=MODEL_DIR, device=device)
+        else:
+            from experiments.a3_optimization.connectivity import measure_pairs_on_modal
+
+            rows = measure_pairs_on_modal(pairs())
         RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
         RESULTS_PATH.write_text(json.dumps(rows, indent=2) + "\n")
         print(f"Wrote {len(rows)} cells to {RESULTS_PATH}")

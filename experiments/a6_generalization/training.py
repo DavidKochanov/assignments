@@ -57,6 +57,11 @@ def train(config, *, root=None, output=None, device='cuda'):
     train_rows, val = data(c, root)
     torch.set_num_threads(4)
     model = models.build(c, root).to(device)
+    forward_model = (
+        torch.compile(model, mode='default')
+        if str(device).startswith('cuda') and c.architecture != 'moe'
+        else model
+    )
     optimizer = optimizers.build(model, c)
     rates = [g['lr'] for g in optimizer.param_groups]
     decay = build_masked_weight_decay_parameter_groups(model, c.wd)[0]['params']
@@ -98,7 +103,7 @@ def train(config, *, root=None, output=None, device='cuda'):
                     np.array(rows[offset : offset + c.micro_batch]), dtype=torch.long, device=device
                 )
                 with autocast(device):
-                    logits = model(ids)
+                    logits = forward_model(ids) if len(ids) == c.micro_batch else model(ids)
                     loss = nll(logits, ids)
                     if hasattr(model, 'auxiliary_loss'):
                         loss = loss + model.auxiliary_loss()
@@ -161,12 +166,30 @@ def run(config):
         user_volume.commit()
 
 
-def launch(config, gpu='H100'):
+def launch(config, gpu=None, *, local=None, backend=None):
+    from utils import execution_backend
+
+    if backend is not None:
+        resolved = backend.strip().lower()
+    elif local is True:
+        resolved = 'local'
+    elif local is False:
+        resolved = 'modal'
+    else:
+        resolved = execution_backend()
+    if resolved == 'local':
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        return train(config, device=device)
+    if resolved == 'colab':
+        from colab_train import launch_a6_job
+
+        return launch_a6_job(config, gpu=gpu)
+
     import modal
     from modal_utils import app, build_image, VOLUME_MOUNTS, MODAL_ENVIRONMENT
 
     remote = app.function(
-        image=build_image(), volumes=VOLUME_MOUNTS, gpu=gpu, cpu=4, memory=32768, timeout=24 * 3600
+        image=build_image(), volumes=VOLUME_MOUNTS, gpu=gpu or 'H100', cpu=4, memory=32768, timeout=24 * 3600
     )(run)
     with modal.enable_output(), app.run(environment_name=MODAL_ENVIRONMENT, detach=True):
         call = remote.spawn(config)

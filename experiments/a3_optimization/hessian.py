@@ -105,7 +105,10 @@ class ProbeHessian:
             Hv = H.hvp(v)          # v: flat FP32 vector on the model's device
     """
 
-    def __init__(self, model, probe, chunk=4, retain=None):
+    def __init__(self, model, probe, chunk=None, retain=None):
+        from utils import local_hessian_chunk
+
+        chunk = local_hessian_chunk(default=4) if chunk is None else chunk
         self.model = model
         self.chunks = list(probe.split(chunk))
         self.weights = [len(c) / len(probe) for c in self.chunks]

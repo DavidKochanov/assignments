@@ -203,10 +203,23 @@ def continue_projected(run, step, transform="full", *, k=10, steps=300, refresh=
                        probe_gradient_fraction=float(coeff.square().sum() / H.gradient.square().sum()))
             basis = new
         model.train()
-        batch = batches[(step + i) % len(batches)].to(device)
+        batch = batches[(step + i) % len(batches)]
         optimizer.zero_grad(set_to_none=True)
-        loss = causal_lm_loss(model(input_ids=batch), batch)
-        loss.backward()
+        from utils import local_max_micro_batch_size, use_local_backend
+
+        max_mbs = local_max_micro_batch_size() if use_local_backend() else None
+        if max_mbs is not None and len(batch) > max_mbs:
+            loss_value = 0.0
+            for start in range(0, len(batch), max_mbs):
+                sub = batch[start : start + max_mbs].to(device)
+                sub_loss = causal_lm_loss(model(input_ids=sub), sub) * (len(sub) / len(batch))
+                sub_loss.backward()
+                loss_value += float(sub_loss.detach())
+        else:
+            batch = batch.to(device)
+            loss = causal_lm_loss(model(input_ids=batch), batch)
+            loss.backward()
+            loss_value = float(loss.detach())
         g = hs.flatten([p.grad for p in params], params)
         coeff = basis @ g
         new_g = transform(g, basis)
@@ -218,7 +231,7 @@ def continue_projected(run, step, transform="full", *, k=10, steps=300, refresh=
                    if config.grad_norm is not None else None)
         optimizer.step()
         scheduler.step()
-        fields = dict(kind="step", step=step + i + 1, lr=lr, loss=float(loss),
+        fields = dict(kind="step", step=step + i + 1, lr=lr, loss=loss_value,
                       gradient_norm=float(g.norm()), clipped_norm=clipped,
                       top_fraction=float(coeff.square().sum() / g.square().sum().clamp_min(1e-30)))
         if (i + 1) % eval_every == 0 or i + 1 == steps:

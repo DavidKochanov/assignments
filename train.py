@@ -609,8 +609,21 @@ def train(config):
     )
 
     num_cuda_devices = torch.cuda.device_count()
-    torch_compile_enabled = num_cuda_devices == 1 and config.num_micro_batches == 1
-    torch_compile_mode = config.torch_compile_mode if torch_compile_enabled else None
+    switching_architecture = config.model_builder_kwargs.get("switch_step") is not None
+    uses_moe_builder = (config.model_builder or "").endswith(":MoELM")
+    torch_compile_enabled = (
+        num_cuda_devices == 1
+        and config.torch_compile_mode is not None
+        and not switching_architecture
+        and not (config.num_micro_batches > 1 and uses_moe_builder)
+    )
+    if torch_compile_enabled:
+        if config.num_micro_batches > 1 and config.torch_compile_mode == "reduce-overhead":
+            torch_compile_mode = "default"
+        else:
+            torch_compile_mode = config.torch_compile_mode
+    else:
+        torch_compile_mode = None
     device = "cuda:0" if num_cuda_devices > 0 else "cpu"
 
     completed_model = checkpointer.load_completed_model_if_available(
@@ -624,8 +637,13 @@ def train(config):
 
     print(f"Found {num_cuda_devices} CUDA devices; using {device}")
     if config.num_micro_batches > 1:
-        assert not torch_compile_enabled
-        print("Skipping torch.compile because num_micro_batches > 1.")
+        if torch_compile_enabled and torch_compile_mode != config.torch_compile_mode:
+            print(
+                f"Using torch.compile(mode={torch_compile_mode!r}) because "
+                "num_micro_batches > 1 (CUDA graphs disabled)."
+            )
+        elif not torch_compile_enabled:
+            print("Skipping torch.compile for multi-microbatch model.")
     base_model = build_model(config, device=device)
     base_model.train()
     model = base_model
@@ -733,11 +751,12 @@ def train(config):
                 raise ValueError("Cannot resume: the checkpoint has no matching EMA state.")
         ema = ParameterEMA(list(base_model.parameters()), config.ema_decays, ema_state)
 
-    training_loss = CausalLMTrainingLoss(model)
+    eager_training_loss = CausalLMTrainingLoss(model)
+    compiled_training_loss = eager_training_loss
     if torch_compile_enabled:
         assert num_cuda_devices == 1
         print(f"Compiling training loss with torch.compile(mode={torch_compile_mode!r})")
-        training_loss = torch.compile(training_loss, mode=torch_compile_mode)
+        compiled_training_loss = torch.compile(eager_training_loss, mode=torch_compile_mode)
 
     wandb_run_id = checkpointer.wandb_run_id()
 
@@ -796,18 +815,21 @@ def train(config):
             for step in range(start_step, end_step):
                 step_start_time = time.perf_counter()
                 current_loss_tensor = None
+                use_compiled = torch_compile_enabled and not log_module_rms.capture
+                step_training_loss = compiled_training_loss if use_compiled else eager_training_loss
                 for micro_batch in range(config.num_micro_batches):
                     batch_idx = (step * config.num_micro_batches + micro_batch) % len(
                         train_batches
                     )
                     input_ids = train_batches[batch_idx].to(device)
-                    if torch_compile_enabled and hasattr(
-                        torch.compiler,
-                        "cudagraph_mark_step_begin",
+                    if (
+                        use_compiled
+                        and torch_compile_mode == "reduce-overhead"
+                        and hasattr(torch.compiler, "cudagraph_mark_step_begin")
                     ):
                         torch.compiler.cudagraph_mark_step_begin()
                     with autocast_context(config.precision, device=device):
-                        loss = training_loss(input_ids)
+                        loss = step_training_loss(input_ids)
                     loss = loss / config.num_micro_batches
                     detached_loss = loss.detach().clone()
                     if current_loss_tensor is None:

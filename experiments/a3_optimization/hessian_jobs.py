@@ -18,17 +18,7 @@ from __future__ import annotations
 import json
 from pathlib import Path, PurePosixPath
 
-import modal
-from modal.exception import NotFoundError
-
-from modal_utils import (
-    MODAL_DATA_DIR,
-    MODAL_ENVIRONMENT,
-    VOLUME_MOUNTS,
-    build_image,
-    timestamped_modal_app_name,
-    user_volume,
-)
+from utils import execution_backend, use_local_backend
 
 EXPERIMENT_KEY = "a3-inside-the-hessian"
 RESULTS_DIR = Path(__file__).resolve().parent / "results" / EXPERIMENT_KEY
@@ -74,47 +64,93 @@ def _check(jobs):
 
 
 def _volume_results():
+    from modal.exception import NotFoundError
+    from modal_utils import user_volume
+
     try:
         return {PurePosixPath(e.path).name for e in user_volume.listdir(VOLUME_RESULTS)}
     except NotFoundError:  # nothing has finished yet
         return set()
 
 
-app = modal.App("dl-alchemy-a3-hessian")
-
-
-@app.function(image=build_image(), volumes=VOLUME_MOUNTS, gpu="H100", timeout=6 * 60 * 60)
 def _run_job_remote(job):
+    from modal_utils import MODAL_DATA_DIR, user_volume
+
     try:
         return run_job(job, MODAL_DATA_DIR / VOLUME_RESULTS)
     finally:
         user_volume.commit()
 
 
-def launch(jobs, local=False, max_parallel=8):
-    """Run jobs on Modal (detached, at most max_parallel at once) or here."""
+def launch(jobs, local=None, max_parallel=8, *, backend=None):
+    """Run jobs locally, on Colab, or on Modal (detached, at most max_parallel at once)."""
     _check(jobs)
-    if local:
-        return [run_job(j, RESULTS_DIR) for j in jobs]
+    if backend is not None:
+        resolved = backend.strip().lower()
+    elif local is True:
+        resolved = "local"
+    elif local is False:
+        resolved = "modal"
+    else:
+        resolved = execution_backend()
+    if resolved == "local":
+        results = []
+        for j in jobs:
+            path = RESULTS_DIR / _filename(j)
+            print(("done   " if path.exists() else "run    ") + j["name"], flush=True)
+            results.append(run_job(j, RESULTS_DIR))
+        return results
+    if resolved == "colab":
+        from colab_train import launch_a3_hessian_jobs
+
+        return launch_a3_hessian_jobs(jobs, results_dir=RESULTS_DIR)
+    import modal
+    from modal_utils import (
+        MODAL_ENVIRONMENT,
+        VOLUME_MOUNTS,
+        build_image,
+        timestamped_modal_app_name,
+    )
+
     done = _volume_results()
     pending = [j for j in jobs if _filename(j) not in done]
     for j in jobs:
         print(("launch " if j in pending else "done   ") + j["name"])
     if not pending:
         return []
+    app = modal.App("dl-alchemy-a3-hessian")
+    remote = app.function(
+        image=build_image(),
+        volumes=VOLUME_MOUNTS,
+        gpu="H100",
+        timeout=6 * 60 * 60,
+        max_containers=max_parallel,
+    )(_run_job_remote)
     with modal.enable_output(), app.run(
         name=timestamped_modal_app_name("dl-alchemy-a3-hessian"),
         environment_name=MODAL_ENVIRONMENT,
         detach=True,
     ):
-        remote = _run_job_remote.with_options(max_containers=max_parallel)
         calls = [remote.spawn(j) for j in pending]
     return [c.object_id for c in calls]
 
 
-def fetch(names=None):
-    """Copy finished results from your Modal volume into RESULTS_DIR (all if names is None)."""
+def fetch(names=None, *, local=None):
+    """Copy finished results from your Modal volume into RESULTS_DIR (or list local results)."""
+    run_locally = use_local_backend() if local is None else local
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    if run_locally:
+        got = []
+        for path in sorted(RESULTS_DIR.iterdir()):
+            if not path.is_file() or path.name.endswith(".partial"):
+                continue
+            stem = path.name.rsplit(".", 1)[0]
+            if names is not None and stem not in names:
+                continue
+            got.append(stem)
+        return got
+    from modal_utils import user_volume
+
     got = []
     for filename in sorted(_volume_results()):
         stem = filename.rsplit(".", 1)[0]

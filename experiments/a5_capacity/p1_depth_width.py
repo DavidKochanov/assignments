@@ -145,10 +145,17 @@ def plot_loss_vs_parameters(release, output='plots/a5_capacity/loss_vs_parameter
 
 if __name__ == '__main__':
     import argparse
+    from utils import use_local_backend
+
     parser = argparse.ArgumentParser(description='Plot the supplied losses against total parameters.')
-    parser.add_argument('--local', action='store_true', help='Read a mounted/local A5_REFERENCE_ROOT.')
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument('--local', dest='local', action='store_true', default=None,
+                         help='Read a mounted/local A5_REFERENCE_ROOT.')
+    backend.add_argument('--modal', dest='local', action='store_false',
+                         help='Fetch manifest.json from Modal shared volume.')
     args = parser.parse_args()
-    if args.local:
+    run_locally = use_local_backend() if args.local is None else args.local
+    if run_locally:
         release = manifest()
     else:
         # Fetch just the manifest on a Modal CPU; draw and save the PNG locally.

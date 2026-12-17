@@ -6,23 +6,8 @@ from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-import modal
-
 from metric_logging import importable_metric_loggers
-from modal_utils import (
-    DEFAULT_WANDB_SECRET_NAME,
-    MODAL_DATA_DIR,
-    MODAL_ENVIRONMENT,
-    MODAL_MODEL_DIR,
-    MODAL_SHARED_DATASETS_DIR,
-    MODAL_USER_DATASETS_DIR,
-    VOLUME_MOUNTS,
-    app,
-    build_image,
-    secrets,
-    timestamped_modal_app_name,
-    user_volume,
-)
+from utils import execution_backend
 
 if TYPE_CHECKING:
     from train import TrainConfig
@@ -61,6 +46,8 @@ def _print_launched_training_jobs(jobs):
 
 
 def _model_volume_path(run_name: str) -> str:
+    from modal_utils import MODAL_DATA_DIR, MODAL_MODEL_DIR
+
     relative_model_dir = PurePosixPath(MODAL_MODEL_DIR).relative_to(
         PurePosixPath(MODAL_DATA_DIR)
     )
@@ -71,6 +58,7 @@ def _completed_model_exists(config: "TrainConfig") -> tuple[bool, str | None]:
     if config.force_run or not config.save_model:
         return False, None
 
+    from modal_utils import user_volume
     from model_io import CONFIG_FILENAME, WEIGHTS_FILENAME
     from train import checked_train_config, training_run_name
 
@@ -86,20 +74,18 @@ def _completed_model_exists(config: "TrainConfig") -> tuple[bool, str | None]:
     return {CONFIG_FILENAME, WEIGHTS_FILENAME}.issubset(filenames), run_name
 
 
-@app.function(
-    image=build_image(),
-    volumes=VOLUME_MOUNTS,
-    secrets=secrets(),
-    gpu=DEFAULT_MODAL_GPU,
-    max_containers=1,
-    retries=modal.Retries(initial_delay=0.0, max_retries=10),
-    timeout=24 * 60 * 60,
-)
 def _run_training(
     config: "TrainConfig",
     requested_gpu: str,
     requested_environment: str,
 ):
+    from modal_utils import (
+        DEFAULT_WANDB_SECRET_NAME,
+        MODAL_MODEL_DIR,
+        MODAL_SHARED_DATASETS_DIR,
+        MODAL_USER_DATASETS_DIR,
+        user_volume,
+    )
     from train import TrainConfig, train
 
     if not isinstance(config, TrainConfig):
@@ -133,15 +119,55 @@ def _run_training(
 def launch_training_jobs(
     configs: list["TrainConfig"],
     *,
-    gpu: str = DEFAULT_MODAL_GPU,
-    environment_name: str = MODAL_ENVIRONMENT,
+    gpu: str | None = None,
+    environment_name: str | None = None,
     max_parallel_runs: int | None = None,
+    local: bool | None = None,
+    backend: str | None = None,
 ):
     assert isinstance(
         configs, list
     ), "launch_training_jobs expects a list[TrainConfig]; use [config] for one job."
     if not configs:
         raise ValueError("launch_training_jobs requires at least one TrainConfig.")
+
+    if backend is not None:
+        resolved_backend = backend.strip().lower()
+    elif local is True:
+        resolved_backend = "local"
+    elif local is False:
+        resolved_backend = "modal"
+    else:
+        resolved_backend = execution_backend()
+
+    if resolved_backend == "local":
+        from local_train import launch_training_jobs as launch_local_training_jobs
+
+        return launch_local_training_jobs(configs)
+
+    if resolved_backend == "colab":
+        from colab_train import launch_training_jobs as launch_colab_training_jobs
+
+        return launch_colab_training_jobs(configs, gpu=gpu)
+
+    if resolved_backend != "modal":
+        raise ValueError(f"Unknown backend {resolved_backend!r}. Expected 'local', 'colab', or 'modal'.")
+
+    if gpu is None:
+        gpu = DEFAULT_MODAL_GPU
+
+    import modal
+    from modal_utils import (
+        MODAL_ENVIRONMENT,
+        VOLUME_MOUNTS,
+        app,
+        build_image,
+        secrets,
+        timestamped_modal_app_name,
+    )
+
+    if environment_name is None:
+        environment_name = MODAL_ENVIRONMENT
     if max_parallel_runs is None:
         max_parallel_runs = len(configs)
     if max_parallel_runs < 1:
@@ -176,26 +202,28 @@ def launch_training_jobs(
         return jobs
 
     modal_app_name = timestamped_modal_app_name()
+    remote_training = app.function(
+        image=build_image(),
+        volumes=VOLUME_MOUNTS,
+        secrets=secrets(
+            include_wandb=any(config.wandb_online for _, config in pending_configs)
+        ),
+        gpu=gpu,
+        env={
+            "DL_ALCHEMY_MODAL_ENVIRONMENT": environment_name,
+            "MODAL_ENVIRONMENT": environment_name,
+        },
+        max_containers=max_parallel_runs,
+        retries=modal.Retries(initial_delay=0.0, max_retries=10),
+        timeout=24 * 60 * 60,
+    )(_run_training)
+
     with modal.enable_output():
         with app.run(
             name=modal_app_name,
             detach=True,
             environment_name=environment_name,
         ):
-            remote_training = _run_training.with_options(
-                gpu=gpu,
-                env={
-                    "DL_ALCHEMY_MODAL_ENVIRONMENT": environment_name,
-                    "MODAL_ENVIRONMENT": environment_name,
-                },
-                secrets=secrets(
-                    include_wandb=any(
-                        config.wandb_online for _, config in pending_configs
-                    )
-                ),
-                max_containers=max_parallel_runs,
-            )
-
             for job_index, config in pending_configs:
                 remote_config = replace(
                     config,

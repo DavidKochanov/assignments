@@ -30,10 +30,25 @@ def measure(run=RUN, root=REFERENCE_ROOT, device='cuda'):
 
 
 if __name__ == '__main__':
-    import modal
-    from modal_utils import app, build_image, VOLUME_MOUNTS, MODAL_ENVIRONMENT
+    import argparse
+    from utils import use_local_backend
     from .diagnostics import save
-    probe = app.function(image=build_image(), volumes=VOLUME_MOUNTS, gpu='H100')(measure)
-    with modal.enable_output(), app.run(environment_name=MODAL_ENVIRONMENT):
-        save(OUTPUT, probe.remote())
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument('--local', dest='local', action='store_true', default=None,
+                         help='run on this machine')
+    backend.add_argument('--modal', dest='local', action='store_false',
+                         help='run on Modal')
+    args = parser.parse_args()
+    run_locally = use_local_backend() if args.local is None else args.local
+    if run_locally:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        save(OUTPUT, measure(device=device))
+    else:
+        import modal
+        from modal_utils import app, build_image, VOLUME_MOUNTS, MODAL_ENVIRONMENT
+        probe = app.function(image=build_image(), volumes=VOLUME_MOUNTS, gpu='H100')(measure)
+        with modal.enable_output(), app.run(environment_name=MODAL_ENVIRONMENT):
+            save(OUTPUT, probe.remote())
     print(OUTPUT)

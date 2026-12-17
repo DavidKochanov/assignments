@@ -90,19 +90,28 @@ STAGES = {"a": LOOK_JOBS, "b-rescale": RESCALE_JOBS, "b-measure": FINAL_JOBS, "c
 
 
 def main():
+    from utils import execution_backend
+
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("stage", choices=(*STAGES, "b-train", "fetch"))
-    parser.add_argument("--local", action="store_true", help="run on this machine's GPU")
+    backend_group = parser.add_mutually_exclusive_group()
+    backend_group.add_argument("--local", dest="backend", action="store_const", const="local",
+                               help="run on this machine's GPU")
+    backend_group.add_argument("--colab", dest="backend", action="store_const", const="colab",
+                               help="run on a Google Colab GPU via colab CLI")
+    backend_group.add_argument("--modal", dest="backend", action="store_const", const="modal",
+                               help="submit remote jobs to Modal")
     args = parser.parse_args()
+    backend = args.backend or execution_backend()
     if args.stage == "b-train":
         from modal_train import launch_training_jobs
 
-        launch_training_jobs(RUNS)
+        launch_training_jobs(RUNS, backend=backend)
     elif args.stage == "fetch":
-        print(fetch([j["name"] for jobs in STAGES.values() for j in jobs]))
+        print(fetch([j["name"] for jobs in STAGES.values() for j in jobs], local=(backend != "modal")))
     else:
-        launch(STAGES[args.stage], local=args.local)
+        launch(STAGES[args.stage], backend=backend)
 
 
 if __name__ == "__main__":

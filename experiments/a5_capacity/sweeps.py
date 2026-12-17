@@ -120,24 +120,44 @@ def run(config):
         user_volume.commit()
 
 
-def launch(config, gpu='H100'):
+def launch(config, gpu=None, *, local=None, backend=None):
+    from utils import execution_backend
+
+    if backend is not None:
+        resolved = backend.strip().lower()
+    elif local is True:
+        resolved = 'local'
+    elif local is False:
+        resolved = 'modal'
+    else:
+        resolved = execution_backend()
+    if resolved == 'local':
+        from local_train import launch_training_jobs
+        return launch_training_jobs([config], runner=train)
+    if resolved == 'colab':
+        from colab_train import launch_training_jobs
+        return launch_training_jobs(
+            [config],
+            gpu=gpu,
+            runner_path='experiments.a5_capacity.sweeps:train',
+        )
     import modal
     from modal_utils import app, build_image, VOLUME_MOUNTS, MODAL_ENVIRONMENT, secrets
     remote = app.function(image=build_image(), volumes=VOLUME_MOUNTS,
                           secrets=secrets(include_wandb=config.wandb_online),
-                          gpu=gpu, cpu=8, memory=32768, timeout=24*3600)(run)
+                          gpu=gpu or 'H100', cpu=8, memory=32768, timeout=24*3600)(run)
     with modal.enable_output(), app.run(environment_name=MODAL_ENVIRONMENT, detach=True):
         call = remote.spawn(config)
         print('Modal call:', call.object_id, 'run:', config.run_name)
         return call.object_id
 
 
-def launch_one(name='dense', lr=.003, *, local=False, dry_run=False, **overrides):
+def launch_one(name='dense', lr=.003, *, local=None, backend=None, dry_run=False, **overrides):
     cfg = config(name, lr, **overrides)
     if dry_run:
         print(cfg)
         return cfg
-    return train(cfg) if local else launch(cfg)
+    return launch(cfg, local=local, backend=backend)
 
 
 if __name__ == '__main__':

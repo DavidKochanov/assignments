@@ -11,16 +11,6 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
-import modal
-
-from modal_utils import (
-    MODAL_ENVIRONMENT,
-    MODAL_MODEL_DIR,
-    VOLUME_MOUNTS,
-    build_image,
-    timestamped_modal_app_name,
-)
-
 ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
 EVAL_BATCH_SIZE = 64
 
@@ -105,20 +95,33 @@ def measure_pairs(pairs, *, model_dir, **kwargs):
     return rows
 
 
-app = modal.App("dl-alchemy-a3-connectivity")
-
-
-@app.function(image=build_image(), volumes=VOLUME_MOUNTS, gpu="H100", timeout=6 * 60 * 60)
 def _measure_pairs_remote(pairs, kwargs):
+    from modal_utils import MODAL_MODEL_DIR
+
     pairs = [tuple(tuple(ref) for ref in pair) for pair in pairs]
     return measure_pairs(pairs, model_dir=str(MODAL_MODEL_DIR), **kwargs)
 
 
 def measure_pairs_on_modal(pairs, **kwargs):
     """Run measure_pairs on one Modal H100 against your Modal checkpoint volume."""
+    import modal
+    from modal_utils import (
+        MODAL_ENVIRONMENT,
+        VOLUME_MOUNTS,
+        build_image,
+        timestamped_modal_app_name,
+    )
+
+    app = modal.App("dl-alchemy-a3-connectivity")
+    remote = app.function(
+        image=build_image(),
+        volumes=VOLUME_MOUNTS,
+        gpu="H100",
+        timeout=6 * 60 * 60,
+    )(_measure_pairs_remote)
     with modal.enable_output():
         with app.run(
             name=timestamped_modal_app_name("dl-alchemy-a3-connectivity"),
             environment_name=MODAL_ENVIRONMENT,
         ):
-            return _measure_pairs_remote.remote(pairs, kwargs)
+            return remote.remote(pairs, kwargs)

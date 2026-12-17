@@ -67,7 +67,7 @@ def family(name):
 
 
 class SharpnessLogger:
-    def __init__(self, every=25, steps=None, probe="batch", kinds=("raw", "pre"), chunk=4,
+    def __init__(self, every=25, steps=None, probe="batch", kinds=("raw", "pre"), chunk=None,
                  cold_steps=16, warm_steps=10):
         """Measure at every `every`-th update, or at the updates listed in `steps`.
 
@@ -175,9 +175,11 @@ class ProbeHessian:
     model's .grad fields are never touched.
     """
 
-    def __init__(self, model, probe, chunk=4):
+    def __init__(self, model, probe, chunk=None):
         from train import causal_lm_loss
+        from utils import local_hessian_chunk
 
+        chunk = local_hessian_chunk(default=4) if chunk is None else chunk
         self.loss_fn = causal_lm_loss
         self.model = model
         self.chunks = list(probe.split(chunk))

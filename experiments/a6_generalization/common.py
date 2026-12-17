@@ -6,7 +6,23 @@ import os
 from pathlib import Path
 import numpy as np
 
-REFERENCE_ROOT = Path(os.environ.get('A6_REFERENCE_ROOT', '/root/shared_data/a6_generalization/v1'))
+def _default_reference_root():
+    env = os.environ.get('A6_REFERENCE_ROOT')
+    if env:
+        return Path(env)
+    from utils import DATA_DIR, REPO_ROOT
+
+    for candidate in (
+        Path('/root/shared_data/a6_generalization/v1'),
+        Path(REPO_ROOT) / 'data' / 'a6_generalization' / 'v1',
+        Path(DATA_DIR) / 'a6_generalization' / 'v1',
+    ):
+        if candidate.exists():
+            return candidate
+    return Path(DATA_DIR) / 'a6_generalization' / 'v1'
+
+
+REFERENCE_ROOT = _default_reference_root()
 SAMPLE_COUNTS = (1000, 3000, 10000, 30000)
 PASSES = (1, 4, 16)
 VOCAB = (
