@@ -572,6 +572,10 @@ if drive_root is not None and model_dir == "/content/dl_alchemy/ckpts":
     model_dir = str(drive_root / "ckpts")
     os.environ["DL_ALCHEMY_MODEL_DIR"] = model_dir
     print(f"Colab: Google Drive detected -> persisting checkpoints to {model_dir}", flush=True)
+if drive_root is not None and not os.environ.get("WANDB_DIR"):
+    wandb_dir = drive_root / "wandb"
+    wandb_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["WANDB_DIR"] = str(wandb_dir)
 
 # Ensure default DCLM dataset is staged on local SSD (reusing/saving Google Drive cache if mounted).
 needs_dclm = any(

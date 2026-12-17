@@ -394,6 +394,50 @@ class LocalLaunchTests(unittest.TestCase):
             mock_dl2.assert_not_called()
             self.assertEqual((local_data2 / "train" / "tokens.bin").read_bytes(), b"12345678")
 
+    def test_local_wandb_browser_viewer_parses_offline_run(self):
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        import threading
+        import wandb
+        from scripts.view_wandb import RunStore, make_handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"WANDB_MODE": "offline"}, clear=False):
+                run = wandb.init(
+                    project="assignments",
+                    name="viewer-unit-test",
+                    dir=tmp,
+                    config={"lr": 0.003, "model_name": "d8"},
+                    tags=["unit"],
+                )
+                wandb.log({"train/loss": 3.5, "val/loss": 3.6}, step=0)
+                wandb.log({"train/loss": 3.1, "val/loss": 3.2}, step=1)
+                run.finish()
+
+            store = RunStore(Path(tmp) / "wandb")
+            runs = store.load_all()
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0]["name"], "viewer-unit-test")
+            self.assertEqual(runs[0]["state"], "finished")
+            self.assertEqual(runs[0]["series"]["train/loss"]["value"], [3.5, 3.1])
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                html = opener.open(f"http://127.0.0.1:{port}/").read().decode()
+                self.assertIn("Local Viewer", html)
+                payload = json.loads(
+                    opener.open(f"http://127.0.0.1:{port}/api/runs").read().decode()
+                )
+                self.assertEqual(len(payload["runs"]), 1)
+                self.assertEqual(payload["runs"][0]["config"]["lr"], 0.003)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

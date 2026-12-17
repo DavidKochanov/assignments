@@ -55,7 +55,12 @@ environment variable `DL_ALCHEMY_BACKEND=local|colab|modal`:
    uv run python -m experiments.a4_stability.sweeps
    ```
    - Effective `batch_size` and run names are preserved via gradient accumulation (`CONFIG_LOCAL_MAX_MICRO_BATCH_SIZE = 8`, overridable with `DL_ALCHEMY_LOCAL_MAX_MICRO_BATCH_SIZE=none`).
-   - If W&B is not logged in locally, runs automatically fall back to `WANDB_MODE=offline` so logs save under `./wandb/`. For online W&B, set `CONFIG_WANDB_ENTITY` in [utils.py](utils.py) and run `uv run wandb login`.
+   - If W&B is not logged in locally, runs automatically fall back to `WANDB_MODE=offline` so logs save under `./wandb/`. View them locally without a W&B account or Docker via terminal (`uv run wandb leet ./wandb`) or in your browser:
+     ```bash
+     uv run python -m scripts.view_wandb                # opens http://127.0.0.1:8765
+     uv run python -m scripts.view_wandb --pull-colab   # also pulls offline runs from active Colab session
+     ```
+     For online W&B, set `CONFIG_WANDB_ENTITY` in [utils.py](utils.py) and run `uv run wandb login`.
    - Completed checkpoints are skipped automatically on re-runs.
 
 ### Google Colab (`G4` 96 GB / `A100` / `H100`)
